@@ -1,0 +1,68 @@
+# Bounded CPU filter graphs
+
+This experimental extension adds `tvg::FilterGraph` to the 1.1.2 baseline.
+It accepts typed C++ descriptors directly and requires no SVG/XML parser.
+It supports sRGB Gaussian blur, fractional offset, flood, composite-in and
+ordered merge with `SourceGraphic` and `SourceAlpha` inputs. SVG-loader graph
+construction, other operations and GPU execution are later work.
+
+`configure()` copies descriptors and validates the owned snapshot. Inputs refer
+only to preceding operation IDs or the two source constants. A failed configure
+preserves the prior graph. The bounds are 256 operations, 1,024 merge references,
+2,048 pixels per surface axis, sigma up to 128 and displacement up to 32,768.
+Regions use finite, ordered device-pixel edges; empty regions are supported.
+
+`apply()` is synchronous. Source and target surfaces contain premultiplied
+`uint32_t` pixel words `0xAABBGGRR`, independent of host byte order. Stride and
+capacity are measured in pixels. Metadata/options/statistics and private graph
+storage must be disjoint from pixels. Source pixels remain immutable through
+completion. Source and target pixels may overlap: publication happens after the
+last input use. Every reported failure leaves target pixels and padding intact.
+Statistics are written only after validating an executable call.
+
+```cpp
+// Source/target point to already-owned, aligned pixel storage.
+auto* graph = tvg::FilterGraph::gen();
+if (!graph) return;
+tvg::FilterPrimitive blur;
+blur.op = tvg::FilterOp::GaussianBlur;
+blur.input = tvg::FilterGraph::SourceAlpha;
+blur.x = blur.y = 1.25f;
+blur.region = {0, 0, float(width), float(height)};
+tvg::FilterGraphDesc description {&blur, 1, nullptr, 0, 0, blur.region};
+if (graph->configure(description) == tvg::FilterResult::Success) {
+    tvg::FilterSource input {source, width, height, stride, capacity};
+    tvg::FilterTarget output {target, width, height, stride, capacity};
+    auto result = graph->apply(input, output);
+    // Handle InvalidArguments, NonSupport, Limit or FailedAllocation explicitly.
+    (void)result;
+}
+delete graph;
+```
+
+The caller supplies a normal thread with an initialized allocator. Graph-only
+execution does not create workers or depend on the canvas engine lifetime.
+Exclude configure/destruction from apply calls; independent const calls can use
+separate inputs, outputs and statistics. The no-fenv profile uses normal nearest
+floating-point arithmetic. Heap allocation overhead and configured graph storage
+are separate from the per-call scratch payload limit.
+
+The generic evaluator preserves transparent samples, per-primitive/final region
+coverage, separable convolution rounding and bilinear offset order. Optimized
+execution propagates alpha-only planes, reuses surfaces after their final
+consumer, and recognizes a fully checked common shadow chain. Its fused kernel
+retains each intermediate rounding and coverage step. A nonmatching graph uses
+the generic supported operations. `FilterOptions::optimize = false` selects the
+RGBA evaluator for differential tests. No stock `DropShadow` substitution occurs.
+
+The default per-call bounds are 64 MiB scratch payload and one billion abstract
+pixel/sample work units. `FilterStats` reports the measured scratch high-water
+mark, charged work, alpha operations, reused surfaces and fused graphs. Failure
+at either budget returns `FilterResult::Limit`; it never publishes partial
+pixels. These are CPU allocation/work bounds, not a hard process-memory or
+wall-clock guarantee.
+
+`test/testFilterGraph.cpp` covers generic/optimized equality, near-miss graph
+guards, fractional regions/offsets, anisotropic blur, padded surfaces, in-place
+publication, immutable configuration, malformed descriptors and budget errors.
+No browser-conformance or non-host hardware result is implied by these tests.

@@ -13,6 +13,7 @@ test_file = [
     'testAccessor.cpp',
     'testAnimation.cpp',
     'testFill.cpp',
+    'testFilterGraph.cpp',
     'testInitializer.cpp',
     'testLottie.cpp',
     'testMain.cpp',

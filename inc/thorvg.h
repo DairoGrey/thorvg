@@ -2531,6 +2531,107 @@ struct TVG_API WgCanvas final : Canvas
 };
 
 
+/** @brief Result of the bounded CPU filter-graph API (fork extension). */
+enum class FilterResult : uint8_t
+{
+    Success, InvalidArguments, NonSupport, Limit, FailedAllocation, Unconfigured
+};
+
+/** @brief Supported sRGB filter operations. No SVG parser is required. */
+enum class FilterOp : uint8_t { GaussianBlur, Offset, Flood, CompositeIn, Merge };
+
+/** @brief Device-pixel edge coordinates, inclusive left/top, exclusive right/bottom.
+ * Empty regions are valid. All edges must be finite and ordered. */
+struct FilterRegion
+{
+    float left = 0, top = 0, right = 0, bottom = 0;
+};
+
+/** @brief One typed operation. IDs refer only to preceding operations or the
+ * two source constants in FilterGraph. Parameters are sigmas for blur and
+ * fractional device-pixel displacement for offset. rgba is unpremultiplied
+ * 0xAABBGGRR for Flood. mergeFirst/count index the descriptor's ordered inputs.
+ * This is a C++ API descriptor, never a serialized representation. */
+struct FilterPrimitive
+{
+    FilterOp op = FilterOp::Flood;
+    uint32_t input = UINT32_MAX, input2 = UINT32_MAX;
+    uint32_t rgba = 0;
+    float x = 0, y = 0;
+    FilterRegion region;
+    uint32_t mergeFirst = 0, mergeCount = 0;
+};
+
+struct FilterGraphDesc
+{
+    const FilterPrimitive* primitives = nullptr;
+    uint32_t count = 0;
+    const uint32_t* mergeInputs = nullptr;
+    uint32_t mergeCount = 0;
+    uint32_t output = 0;
+    FilterRegion region;
+};
+
+/** @brief Premultiplied ABGR8888 pixel words (0xAABBGGRR), independent of native
+ * byte order. Stride and capacity are in uint32_t pixels. Storage must be aligned,
+ * readable/writable as appropriate, and alive through synchronous completion. */
+struct FilterSource
+{
+    const uint32_t* data = nullptr;
+    uint32_t width = 0, height = 0, stride = 0;
+    uint64_t capacity = 0;
+};
+struct FilterTarget
+{
+    uint32_t* data = nullptr;
+    uint32_t width = 0, height = 0, stride = 0;
+    uint64_t capacity = 0;
+};
+
+struct FilterOptions
+{
+    uint64_t scratchLimit = 64ull * 1024 * 1024;
+    uint64_t workLimit = 1000000000ull;
+    bool optimize = true; ///< false forces generic RGBA evaluation for comparison.
+};
+struct FilterStats
+{
+    uint64_t scratchPeak = 0, workUsed = 0;
+    uint32_t alphaOperations = 0, reusedSurfaces = 0, fusedGraphs = 0;
+};
+
+/** @brief Immutable configured graph with bounded synchronous CPU evaluation.
+ * gen() returns a caller-owned object, released with delete after its last use.
+ * configure() copies descriptors transactionally; failure preserves the old graph.
+ * Maximum 256 operations, 1,024 merge inputs and 2,048 pixels per surface axis.
+ * The implementation supports sRGB and transparent edges; no dynamic fenv,
+ * SVG-loader integration, GPU implementation or automatic DropShadow rewrite is
+ * implied. Descriptors, options and statistics must not overlap pixel storage;
+ * pixel storage must not overlap private graph state. Surface metadata is
+ * snapshotted at entry; source pixels stay immutable through completion.
+ * configure()/destruction require exclusion from apply(); separate const apply()
+ * calls may use independent immutable inputs, destinations and statistics.
+ * Reported failure leaves every target byte unchanged, including in-place calls.
+ */
+class TVG_API FilterGraph final
+{
+public:
+    static constexpr uint32_t SourceGraphic = UINT32_MAX;
+    static constexpr uint32_t SourceAlpha = UINT32_MAX - 1;
+    static FilterGraph* gen() noexcept;
+    ~FilterGraph();
+    static void operator delete(void* pointer) noexcept;
+    FilterResult configure(const FilterGraphDesc& descriptor) noexcept;
+    FilterResult apply(const FilterSource& source, const FilterTarget& target,
+                       const FilterOptions& options = {}, FilterStats* stats = nullptr) const noexcept;
+private:
+    FilterGraph() noexcept;
+    FilterGraph(const FilterGraph&) = delete;
+    FilterGraph& operator=(const FilterGraph&) = delete;
+    struct Impl;
+    Impl* impl;
+};
+
 /**
  * @class Initializer
  *

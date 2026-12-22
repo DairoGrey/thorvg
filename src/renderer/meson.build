@@ -26,6 +26,7 @@ source_file = [
    'tvgAnimation.cpp',
    'tvgCanvas.cpp',
    'tvgFill.cpp',
+   'tvgFilterGraph.cpp',
    'tvgInitializer.cpp',
    'tvgLoaderMgr.cpp',
    'tvgPaint.cpp',
