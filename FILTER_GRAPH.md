@@ -6,6 +6,15 @@ It supports sRGB Gaussian blur, fractional offset, flood, composite-in and
 ordered merge with `SourceGraphic` and `SourceAlpha` inputs. SVG-loader graph
 construction, other operations and GPU execution are later work.
 
+CPU coverage, convolution and fractional-offset rounding uses a private bounded
+nonnegative conversion instead of a general `lroundf` call. Promoting the float
+to double before adding 0.5 preserves ties and their immediate predecessors;
+float addition alone can round a predecessor up to the wrong integer. Callers
+prove finite values in [0, 2^24]. Convolution order, per-stage byte rounding,
+region coverage and fractional interpolation remain unchanged. Tests compare
+the helper with `lroundf` at 65,536 half-integer boundaries and adjacent floats,
+and at 200,000 additional bounded float bit patterns.
+
 `configure()` copies descriptors and validates the owned snapshot. Inputs refer
 only to preceding operation IDs or the two source constants. A failed configure
 preserves the prior graph. The bounds are 256 operations, 1,024 merge references,

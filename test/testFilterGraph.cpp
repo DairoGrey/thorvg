@@ -6,8 +6,29 @@
 #include <memory>
 #include <cmath>
 #include <limits>
+#include <cstring>
+#include "../src/renderer/tvgFilterMath.h"
 
 using namespace tvg;
+
+TEST_CASE("Filter channel rounding preserves float tie boundaries", "[tvgFilterGraph]")
+{
+    for (uint32_t n = 0; n < 65536; ++n) {
+        float tie = float(n) + 0.5f;
+        for (float value : {std::nextafter(tie, 0.0f), tie,
+                            std::nextafter(tie, std::numeric_limits<float>::infinity())})
+            REQUIRE(filtermath::roundPositive(value) == uint32_t(std::lround(value)));
+    }
+    uint32_t seed = 0x735ca9;
+    for (uint32_t i = 0; i < 200000; ++i) {
+        seed = seed * 1664525u + 1013904223u;
+        uint32_t bits = seed % 0x4b800001u; // all finite float encodings from +0 through 2^24
+        float value;
+        std::memcpy(&value, &bits, sizeof(value));
+        REQUIRE(filtermath::roundPositive(value) == uint32_t(std::lround(value)));
+    }
+    REQUIRE(filtermath::roundPositive(-0.0f) == 0);
+}
 
 namespace
 {

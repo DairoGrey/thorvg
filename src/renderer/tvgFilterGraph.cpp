@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include "tvgCommon.h"
+#include "tvgFilterMath.h"
 #include <cmath>
 #include <cstring>
 #include <new>
@@ -56,7 +57,7 @@ uint32_t coverage(const FilterRegion& r, uint32_t x, uint32_t y)
 {
     float a = fmaxf(0, fminf(float(x + 1), r.right) - fmaxf(float(x), r.left))
         * fmaxf(0, fminf(float(y + 1), r.bottom) - fmaxf(float(y), r.top));
-    return uint32_t(lroundf(a * 255));
+    return filtermath::roundPositive(a * 255);
 }
 
 struct Scratch
@@ -219,7 +220,7 @@ bool blur(Scratch& s, const View& out, const View& in, float sigma, bool horizon
                     if (xx >= 0 && yy >= 0 && xx < int(out.width) && yy < int(height))
                         sum += channel(in.pixel(size_t(yy) * out.width + xx), c) * weights[k + radius];
                 }
-                pixel |= uint32_t(lroundf(sum)) << (c * 8);
+                pixel |= filtermath::roundPositive(sum) << (c * 8);
             }
             put(out, size_t(y) * out.width + x, pixel);
         }
@@ -295,7 +296,7 @@ bool shadow(Scratch& s, const FilterSource& source, uint32_t* destination,
                 float sum = 0;
                 for (int k = first; k <= last; ++k)
                     sum += in[size_t(int64_t(i) + int64_t(k) * step)] * weights[k + radius];
-                uint32_t a = uint32_t(lroundf(sum));
+                uint32_t a = filtermath::roundPositive(sum);
                 out[i] = uint8_t(axis ? (a * cover[i] + 127) / 255 : a);
             }
     }
@@ -314,7 +315,7 @@ bool shadow(Scratch& s, const FilterSource& source, uint32_t* destination,
             float a = 0;
             if (iy >= 0 && iy < int(height)) a += alpha[size_t(iy) * width + x] * (1 - fy);
             if (iy + 1 >= 0 && iy + 1 < int(height)) a += alpha[size_t(iy + 1) * width + x] * fy;
-            uint32_t mask = (uint32_t(lroundf(a)) * c + 127) / 255;
+            uint32_t mask = (filtermath::roundPositive(a) * c + 127) / 255;
             // Retain every original stage's separate rounding and coverage.
             uint32_t cast = attenuate(attenuate(attenuate(ink, c), mask), c);
             destination[i] = attenuate(attenuate(over(source.data[size_t(y) * source.stride + x], cast), c), c);
@@ -550,7 +551,7 @@ FilterResult FilterGraph::apply(const FilterSource& sourceDescriptor, const Filt
                                     if (ix + xx >= 0 && iy + yy >= 0 && ix + xx < int(width) && iy + yy < int(height))
                                         sum += channel(a.pixel(size_t(iy + yy) * width + ix + xx), c)
                                             * (xx ? fx : 1 - fx) * (yy ? fy : 1 - fy);
-                            pixel |= uint32_t(lroundf(sum)) << (c * 8);
+                            pixel |= filtermath::roundPositive(sum) << (c * 8);
                         }
                         put(out, size_t(y) * width + x, pixel);
                     }
