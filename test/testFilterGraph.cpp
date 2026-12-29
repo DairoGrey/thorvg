@@ -1,13 +1,14 @@
 /* Copyright (c) 2026 ThorVG project. SPDX-License-Identifier: MIT */
-#include <thorvg.h>
-#include "config.h"
-#include "catch.hpp"
-#include <vector>
-#include <memory>
-#include <cmath>
-#include <limits>
-#include <cstring>
 #include "../src/renderer/tvgFilterMath.h"
+#include "catch.hpp"
+#include "config.h"
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <limits>
+#include <memory>
+#include <thorvg.h>
+#include <vector>
 
 using namespace tvg;
 
@@ -255,6 +256,149 @@ TEST_CASE("Sparse shadow bounds and cached kernels preserve exact output", "[tvg
             REQUIRE(actual == expected);
             REQUIRE(graph->storageBytes() == retained);
         }
+    }
+#endif
+}
+
+TEST_CASE("Sparse shadow exactness, clipping and weight replacement", "[tvgFilterGraph]") {
+#ifdef THORVG_CPU_ENGINE_SUPPORT
+    const uint32_t w = 17, h = 11, stride = w + 4;
+    const uint32_t sentinel = 0x13572468;
+    std::vector<uint32_t> input(stride * h, sentinel);
+    std::vector<FilterPrimitive> primitives;
+    std::vector<uint32_t> refs;
+    auto graph = std::unique_ptr<FilterGraph>(FilterGraph::gen());
+    REQUIRE(graph);
+    const FilterRegion regions[]
+        = { { 0, 0, 17, 11 }, { 1.25f, 0.125f, 15.75f, 9.875f }, { 2.125f, 2.25f, 2.625f, 2.75f },
+              { 0.5f, 0.25f, 1.5f, 1.75f }, { -1.0e12f, -2, 1.0e12f, 3.75f }, { 2.5f, 1, 2.5f, 5 } };
+    for (auto region : regions)
+        for (auto dy : { -32768.0f, -2.25f, 0.0f, 1.625f, 32768.0f })
+            for (auto sigma : { 0.0001f, 0.65f, 1.45f, 4.0f, 128.0f }) {
+                auto d = shadow(primitives, refs, region);
+                primitives[0].x = primitives[0].y = sigma;
+                primitives[1].y = dy;
+                REQUIRE(graph->configure(d) == FilterResult::Success);
+                // Failed replacement and changed caller storage leave the old kernel usable.
+                primitives[0].x = 129;
+                REQUIRE(graph->configure(d) == FilterResult::InvalidArguments);
+                for (int mode = 0; mode < 4; ++mode) {
+                    for (uint32_t y = 0; y < h; ++y)
+                        std::memset(input.data() + y * stride, 0, size_t(w) * 4);
+                    if (mode == 0)
+                        input[0] = 0xff804020;
+                    if (mode == 1)
+                        input[(h - 1) * stride + w - 1] = 0x80112233;
+                    if (mode == 2)
+                        input[2 * stride + 2] = 0xc07f7041;
+                    FilterSource src { input.data(), w, h, stride, input.size() };
+                    std::vector<uint32_t> reference(input.size(), sentinel);
+                    FilterTarget dst { reference.data(), w, h, stride, reference.size() };
+                    FilterOptions options;
+                    options.optimize = false;
+                    REQUIRE(graph->apply(src, dst, options) == FilterResult::Success);
+                    auto inplace = input;
+                    src.data = dst.data = inplace.data();
+                    options.optimize = true;
+                    FilterStats stats;
+                    REQUIRE(graph->apply(src, dst, options, &stats) == FilterResult::Success);
+                    REQUIRE(stats.fusedGraphs == 1);
+                    REQUIRE(reference == inplace);
+                }
+            }
+#endif
+}
+
+TEST_CASE("Fused shadow budget failure does not publish", "[tvgFilterGraph]") {
+#ifdef THORVG_CPU_ENGINE_SUPPORT
+    auto graph = std::unique_ptr<FilterGraph>(FilterGraph::gen());
+    std::vector<FilterPrimitive> primitives;
+    std::vector<uint32_t> refs;
+    auto d = shadow(primitives, refs, { 0.25f, 0, 19.5f, 9.75f });
+    REQUIRE(graph);
+    REQUIRE(graph->configure(d) == FilterResult::Success);
+    auto input = source(20, 10, 23);
+    auto out = input;
+    FilterSource src { input.data(), 20, 10, 23, input.size() };
+    FilterTarget dst { out.data(), 20, 10, 23, out.size() };
+    FilterStats stats;
+    REQUIRE(graph->apply(src, dst, { }, &stats) == FilterResult::Success);
+    REQUIRE(stats.scratchPeak <= 7 * 20 * 10);
+    auto expected = out;
+    out = input;
+    dst.data = out.data();
+    FilterOptions options;
+    options.scratchLimit = stats.scratchPeak - 1;
+    REQUIRE(graph->apply(src, dst, options) == FilterResult::Limit);
+    REQUIRE(out == input);
+    options.scratchLimit = stats.scratchPeak;
+    options.workLimit = stats.workUsed - 1;
+    REQUIRE(graph->apply(src, dst, options) == FilterResult::Limit);
+    REQUIRE(out == input);
+    options.workLimit = stats.workUsed;
+    REQUIRE(graph->apply(src, dst, options) == FilterResult::Success);
+    REQUIRE(out == expected);
+#endif
+}
+
+TEST_CASE("Shadow ROI matches generic evaluation on narrow and overlapping surfaces", "[tvgFilterGraph]") {
+#ifdef THORVG_CPU_ENGINE_SUPPORT
+    uint32_t random = 7812314;
+    auto next = [&]() {
+        random = random * 1664525u + 1013904223u;
+        return random;
+    };
+    auto graph = std::unique_ptr<FilterGraph>(FilterGraph::gen());
+    REQUIRE(graph);
+    std::vector<FilterPrimitive> primitives;
+    std::vector<uint32_t> refs;
+    const float sigmas[] = { 0.0001f, 0.33333334f, 1.65f, 4, 128 };
+    const float offsets[] = { -32768, -4.000001f, -0.5f, 0, 0.000001f, 1.6f, 32768 };
+    for (unsigned trial = 0; trial < 1024; ++trial) {
+        uint32_t width = 1 + next() % 36, height = 1 + next() % 29;
+        if (trial % 131 == 0) {
+            width = 2048;
+            height = 1;
+        } else if (trial % 137 == 0) {
+            width = 1;
+            height = 2048;
+        }
+        auto edge = [&](uint32_t limit) { return float(int(next() % (limit * 128 + 128)) - 64) / 128; };
+        float left = edge(width), right = edge(width), top = edge(height), bottom = edge(height);
+        if (left > right)
+            std::swap(left, right);
+        if (top > bottom)
+            std::swap(top, bottom);
+        const auto description = shadow(primitives, refs, { left, top, right, bottom });
+        primitives[0].x = primitives[0].y = sigmas[next() % 5];
+        primitives[1].y = offsets[next() % 7];
+        REQUIRE(graph->configure(description) == FilterResult::Success);
+        const uint32_t stride = width + 3;
+        std::vector<uint32_t> source(size_t(stride) * height, 0x76543210);
+        for (uint32_t y = 0; y < height; ++y)
+            for (uint32_t x = 0; x < width; ++x)
+                source[size_t(y) * stride + x] = next() % 9 ? 0 : (next() | 0xff000000);
+        // Transparent but noncanonical RGB must still participate in SourceGraphic.
+        if (trial % 17 == 0)
+            source[(height / 2) * stride + width / 2] = 0x00010203;
+        auto expected = source;
+        FilterSource input { source.data(), width, height, stride, source.size() };
+        FilterOptions generic;
+        generic.optimize = false;
+        REQUIRE(graph->apply(input, { expected.data(), width, height, stride, expected.size() }, generic)
+            == FilterResult::Success);
+        auto actual = source;
+        REQUIRE(graph->apply(input, { actual.data(), width, height, stride, actual.size() }) == FilterResult::Success);
+        REQUIRE(actual == expected);
+        auto overlapping = source;
+        overlapping.push_back(0x54321076);
+        auto wanted = overlapping;
+        for (uint32_t y = 0; y < height; ++y)
+            std::copy_n(expected.data() + y * stride, width, wanted.data() + y * stride + 1);
+        REQUIRE(graph->apply({ overlapping.data(), width, height, stride, source.size() },
+                    { overlapping.data() + 1, width, height, stride, source.size() })
+            == FilterResult::Success);
+        REQUIRE(overlapping == wanted);
     }
 #endif
 }

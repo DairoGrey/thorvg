@@ -72,12 +72,16 @@ retains each intermediate rounding and coverage step. A nonmatching graph uses
 the generic supported operations. `FilterOptions::optimize = false` selects the
 RGBA evaluator for differential tests. No stock `DropShadow` substitution occurs.
 
-The fused shadow evaluator scans source alpha and limits separable convolution
-to its conservatively expanded support. It still merges SourceGraphic over the
-complete output region. Empty sources, edges and fractional offsets preserve
-the generic result. Per-axis coverage tables retain the original multiplication
-and byte rounding order. Conservative full-surface work charging is retained;
-this optimization does not raise the accepted-work bound.
+The fused shadow evaluator scans the nonzero source rectangle and limits
+separable convolution to its conservatively expanded support. It skips only taps
+known to be zero, retaining scalar accumulation order and byte rounding. The
+unshifted SourceGraphic contribution is retained even for offscreen shadows or
+noncanonical RGB in a transparent source pixel. Both fractional-offset sample
+rows are tested. Empty sources and clipped edges preserve the generic result.
+Coverage uses at most three rows: first, last and one full interior row. Fractional
+corners retain the original float product and single rounding. Attenuation by 255
+is skipped as an exact identity. Conservative full-surface work charging is
+retained; this optimization does not raise the accepted-work bound.
 
 The default per-call bounds are 64 MiB scratch payload and one billion abstract
 pixel/sample work units. `FilterStats` reports the measured scratch high-water

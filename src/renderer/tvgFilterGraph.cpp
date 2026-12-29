@@ -261,86 +261,156 @@ bool shadowChain(const FilterPrimitive* p, uint32_t n, const uint32_t* refs,
         if (!sameRegion(p[i].region, region)) return false;
     return true;
 }
+// A rectangular region has at most three distinct rows of coverage.
+// Store only the first, last and one interior row, in that order. Never
+// quantize X or Y separately: both fractional edges share one rounding.
+struct ShadowCoverage {
+    int left, right, top, bottom;
+
+    ShadowCoverage(const FilterRegion& r, int width, int height)
+        : left(int(fminf(float(width), fmaxf(0, r.left))))
+        , right(int(ceilf(fminf(float(width), fmaxf(0, r.right)))))
+        , top(int(fminf(float(height), fmaxf(0, r.top))))
+        , bottom(int(ceilf(fminf(float(height), fmaxf(0, r.bottom))))) { }
+
+    int rows() const { return bottom - top < 3 ? bottom - top : 3; }
+    int row(int y) const { return y == top ? 0 : (y == bottom - 1 ? 1 : 2); }
+
+    void fill(uint8_t* table, int width, const FilterRegion& r) const {
+        const int samples[] = { top, bottom - 1, top + 1 };
+        for (int line = 0; line < rows(); ++line) {
+            auto* p = table + line * width;
+            const int y = samples[line];
+            // Use the original expression at edges, even for one-pixel spans.
+            p[left] = uint8_t(coverage(r, left, y));
+            p[right - 1] = uint8_t(coverage(r, right - 1, y));
+            if (right - left > 2)
+                memset(p + left + 1, coverage(r, left + 1, y), size_t(right - left - 2));
+        }
+    }
+};
+
 bool shadow(Scratch& s, const FilterSource& source, uint32_t* destination, const FilterPrimitive* ops,
     const FilterRegion& region, const float* cachedWeights) {
-    uint32_t width = source.width, height = source.height;
-    uint64_t count = uint64_t(width) * height;
-    float sigma = ops[0].x, dy = ops[1].y;
-    int radius = int(ceilf(sigma * 3));
-    uint32_t taps = uint32_t(radius * 2 + 1);
+    const int width = int(source.width), height = int(source.height);
+    const uint64_t count = uint64_t(width) * height;
+    const int radius = int(ceilf(ops[0].x * 3));
+    const auto* weights = cachedWeights;
+    const uint32_t taps = uint32_t(radius * 2 + 1);
+    // Keep the original worst-case work reservation, independent of content.
     if (!s.spend(count * (uint64_t(8) * taps + 64) + taps * 2)) return false;
-    Allocation planes(s, count * 3), overlapMemory(s, uint64_t(width + height) * sizeof(float));
-    if (!planes.data || !overlapMemory.data)
+    const ShadowCoverage clip(region, width, height);
+    memset(destination, 0, size_t(count) * sizeof(uint32_t));
+    if (clip.left >= clip.right || clip.top >= clip.bottom || region.left == region.right
+        || region.top == region.bottom)
+        return true;
+    Allocation planes(s, count * 2 + uint64_t(clip.rows()) * width);
+    if (!planes.data)
         return false;
     auto* alpha = static_cast<uint8_t*>(planes.data);
     auto* temporary = alpha + count;
     auto* cover = temporary + count;
-    const auto* weights = cachedWeights;
-    auto* horizontal = static_cast<float*>(overlapMemory.data);
-    auto* vertical = horizontal + width;
-    for (uint32_t x = 0; x < width; ++x)
-        horizontal[x] = fmaxf(0, fminf(float(x + 1), region.right) - fmaxf(float(x), region.left));
-    for (uint32_t y = 0; y < height; ++y)
-        vertical[y] = fmaxf(0, fminf(float(y + 1), region.bottom) - fmaxf(float(y), region.top));
-    memset(alpha, 0, size_t(count) * 2);
-    uint32_t left = width, top = height, right = 0, bottom = 0;
-    for (uint32_t y = 0; y < height; ++y)
-        for (uint32_t x = 0; x < width; ++x) {
-            size_t i = size_t(y) * width + x;
-            alpha[i] = uint8_t(source.data[size_t(y) * source.stride + x] >> 24);
-            cover[i] = uint8_t(filtermath::roundPositive(horizontal[x] * vertical[y] * 255));
-            if (alpha[i]) {
-                left = x < left ? x : left;
-                top = y < top ? y : top;
-                right = x + 1 > right ? x + 1 : right;
-                bottom = y + 1 > bottom ? y + 1 : bottom;
+
+    // Include every nonzero source word to retain the unshifted merge even
+    // for a caller with noncanonical RGB in a transparent pixel.
+    int left = width, right = 0, top = height, bottom = 0;
+    for (int y = 0; y < height; ++y) {
+        const auto* src = source.data + size_t(y) * source.stride;
+        auto* a = alpha + y * width;
+        int first = width, last = 0;
+        for (int x = 0; x < width; ++x) {
+            a[x] = uint8_t(src[x] >> 24);
+            if (src[x]) {
+                if (x < first)
+                    first = x;
+                last = x + 1;
             }
         }
-    const uint32_t firstX = left > uint32_t(radius) ? left - radius : 0;
-    const uint32_t endX = right + radius < width ? right + radius : width;
-    const uint32_t firstY = top > uint32_t(radius) ? top - radius : 0;
-    const uint32_t endY = bottom + radius < height ? bottom + radius : height;
-    for (uint32_t axis = 0; axis < 2; ++axis) {
-        const auto* in = axis ? temporary : alpha;
-        auto* out = axis ? alpha : temporary;
-        int step = axis ? int(width) : 1;
-        for (uint32_t y = axis ? firstY : top; right && y < (axis ? endY : bottom); ++y)
-            for (uint32_t x = firstX; x < endX; ++x) {
-                size_t i = size_t(y) * width + x;
-                int position = int(axis ? y : x), extent = int(axis ? height : width);
-                int first = position < radius ? -position : -radius;
-                int last = position + radius >= extent ? extent - position - 1 : radius;
-                float sum = 0;
-                for (int k = first; k <= last; ++k)
-                    sum += in[size_t(int64_t(i) + int64_t(k) * step)] * weights[k + radius];
-                uint32_t a = filtermath::roundPositive(sum);
-                out[i] = uint8_t(axis ? (a * cover[i] + 127) / 255 : a);
-            }
+        if (!last)
+            continue;
+        if (first < left)
+            left = first;
+        if (last > right)
+            right = last;
+        if (y < top)
+            top = y;
+        bottom = y + 1;
     }
-    uint32_t ink = premultiply(ops[2].rgba);
-    for (uint32_t y = 0; y < height; ++y) {
+    if (!bottom)
+        return true;
+    // The chain guard guarantees dx == 0. Keep source samples from outside
+    // the filter region: blur is cropped only after the vertical pass.
+    const int x0 = left - radius > clip.left ? left - radius : clip.left;
+    const int x1 = right + radius < clip.right ? right + radius : clip.right;
+    const int y0 = top - radius > clip.top ? top - radius : clip.top;
+    const int y1 = bottom + radius < clip.bottom ? bottom + radius : clip.bottom;
+    if (x0 >= x1)
+        return true;
+    clip.fill(cover, width, region);
+
+    // Skip only known zeros. Retain the original normalized weights, tap
+    // order, and intermediate byte rounding. No skipped cell is sampled.
+    for (int y = top; y < bottom; ++y) {
+        const auto* in = alpha + y * width;
+        auto* out = temporary + y * width;
+        for (int x = x0; x < x1; ++x) {
+            const int first = x - radius < left ? left - x : -radius;
+            const int last = x + radius >= right ? right - x - 1 : radius;
+            float sum = 0;
+            for (int k = first; k <= last; ++k)
+                sum += in[x + k] * weights[k + radius];
+            out[x] = uint8_t(filtermath::roundPositive(sum));
+        }
+    }
+    for (int y = y0; y < y1; ++y) {
+        const auto* row = cover + clip.row(y) * width;
+        const int first = y - radius < top ? top - y : -radius;
+        const int last = y + radius >= bottom ? bottom - y - 1 : radius;
+        auto* out = alpha + y * width;
+        for (int x = x0; x < x1; ++x) {
+            float sum = 0;
+            for (int k = first; k <= last; ++k)
+                sum += temporary[(y + k) * width + x] * weights[k + radius];
+            const uint32_t a = filtermath::roundPositive(sum);
+            out[x] = uint8_t((a * row[x] + 127) / 255);
+        }
+    }
+
+    const float dy = ops[1].y;
+    const uint32_t ink = premultiply(ops[2].rgba);
+    for (int y = clip.top; y < clip.bottom; ++y) {
         float fy = float(y) - dy;
-        int iy = int(floorf(fy));
+        const int iy = int(floorf(fy));
         fy -= iy;
-        for (uint32_t x = 0; x < width; ++x) {
-            size_t i = size_t(y) * width + x;
-            uint32_t c = cover[i];
-            if (!c) {
-                destination[i] = 0;
+        // Test the actual two interpolation rows, including fractional dy.
+        // The source must still be merged if both shadow samples are absent.
+        const auto* a0 = iy >= y0 && iy < y1 ? alpha + iy * width : nullptr;
+        const auto* a1 = iy + 1 >= y0 && iy + 1 < y1 ? alpha + (iy + 1) * width : nullptr;
+        if (!a0 && !a1 && (y < top || y >= bottom))
+            continue;
+        const auto* row = cover + clip.row(y) * width;
+        const auto* src = source.data + size_t(y) * source.stride;
+        auto* dst = destination + y * width;
+        for (int x = x0; x < x1; ++x) {
+            const uint32_t c = row[x];
+            if (!c)
+                continue;
+            float a = 0;
+            if (a0)
+                a += a0[x] * (1 - fy);
+            if (a1)
+                a += a1[x] * fy;
+            const uint32_t opacity = filtermath::roundPositive(a);
+            // Attenuation by 255 is the identity for every byte.
+            if (c == 255) {
+                dst[x] = over(src[x], attenuate(ink, opacity));
                 continue;
             }
-            float a = 0;
-            if (iy >= 0 && iy < int(height)) a += alpha[size_t(iy) * width + x] * (1 - fy);
-            if (iy + 1 >= 0 && iy + 1 < int(height)) a += alpha[size_t(iy + 1) * width + x] * fy;
-            uint32_t mask = (filtermath::roundPositive(a) * c + 127) / 255;
-            // Retain every original stage's separate rounding and coverage.
-            uint32_t cast = attenuate(attenuate(attenuate(ink, c), mask), c);
-            destination[i] = attenuate(attenuate(over(source.data[size_t(y) * source.stride + x], cast), c), c);
+            const uint32_t mask = (opacity * c + 127) / 255;
+            const uint32_t cast = attenuate(attenuate(attenuate(ink, c), mask), c);
+            dst[x] = attenuate(attenuate(over(src[x], cast), c), c);
         }
     }
-    s.stats.alphaOperations += 2;
-    s.stats.reusedSurfaces += 1;
-    s.stats.fusedGraphs += 1;
     return true;
 }
 }  // namespace
@@ -358,7 +428,8 @@ struct FilterGraph::Impl
     {
         if (kernels) {
             for (uint32_t i = 0; i < count * 2; ++i)
-                tvg::free(kernels[i]);
+                if (!(i & 1) || kernels[i] != kernels[i - 1])
+                    tvg::free(kernels[i]);
             tvg::free(kernels);
         }
         tvg::free(ops);
@@ -478,7 +549,7 @@ FilterResult FilterGraph::configure(const FilterGraphDesc& descriptor, uint64_t 
         if (candidate->ops[i].op == FilterOp::GaussianBlur)
             for (uint32_t axis = 0; axis < 2; ++axis) {
                 const float sigma = axis ? candidate->ops[i].y : candidate->ops[i].x;
-                if (sigma >= 0.0001f)
+                if (sigma >= 0.0001f && (!axis || sigma != candidate->ops[i].x))
                     needed += uint64_t(2 * uint32_t(ceilf(sigma * 3)) + 1) * sizeof(float);
             }
     if (needed > storageLimit || storageBytes() > storageLimit - needed) {
@@ -492,6 +563,10 @@ FilterResult FilterGraph::configure(const FilterGraphDesc& descriptor, uint64_t 
                 const float sigma = axis ? candidate->ops[i].y : candidate->ops[i].x;
                 if (sigma < 0.0001f)
                     continue;
+                if (axis && sigma == candidate->ops[i].x) {
+                    candidate->kernels[i * 2 + axis] = candidate->kernels[i * 2];
+                    continue;
+                }
                 const int radius = int(ceilf(sigma * 3));
                 const uint32_t taps = 2 * radius + 1;
                 auto* weights = tvg::malloc<float>(size_t(taps) * sizeof(float));
@@ -554,6 +629,9 @@ FilterResult FilterGraph::apply(const FilterSource& sourceDescriptor, const Filt
         if (!pixels.data
             || !shadow(scratch, source, static_cast<uint32_t*>(pixels.data), impl->ops, impl->region, impl->kernels[0]))
             return finish();
+        scratch.stats.alphaOperations += 2;
+        scratch.stats.reusedSurfaces += 1;
+        scratch.stats.fusedGraphs += 1;
         if (!scratch.spend(count)) return finish();
         for (uint32_t y = 0; y < height; ++y)
             memcpy(target.data + size_t(y) * target.stride,
