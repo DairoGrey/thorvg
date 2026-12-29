@@ -105,7 +105,10 @@ struct Allocation
     Scratch& owner;
     void* data;
     uint64_t bytes;
-    Allocation(Scratch& s, uint64_t n) : owner(s), data(s.allocate(n)), bytes(n) {}
+    Allocation(Scratch& s, uint64_t n)
+        : owner(s)
+        , data(n ? s.allocate(n) : nullptr)
+        , bytes(n) { }
     ~Allocation() { owner.release(data, bytes); }
     Allocation(const Allocation&) = delete;
 };
@@ -188,8 +191,8 @@ bool crop(Scratch& s, const View& v, const FilterRegion& r, uint32_t height)
         }
     return true;
 }
-bool blur(Scratch& s, const View& out, const View& in, float sigma, bool horizontal, uint32_t height)
-{
+bool blur(Scratch& s, const View& out, const View& in, float sigma, bool horizontal, uint32_t height,
+    const float* cachedWeights) {
     uint64_t count = uint64_t(out.width) * height;
     if (sigma < 0.0001f) {
         if (!s.spend(count)) return false;
@@ -199,17 +202,21 @@ bool blur(Scratch& s, const View& out, const View& in, float sigma, bool horizon
     }
     uint32_t radius = uint32_t(ceilf(sigma * 3)), taps = radius * 2 + 1;
     if (!s.spend(count * taps * (out.bytePlane ? 1 : 4) + taps * 2)) return false;
-    Allocation memory(s, uint64_t(taps) * sizeof(float));
-    if (!memory.data) return false;
+    Allocation memory(s, cachedWeights ? 0 : uint64_t(taps) * sizeof(float));
+    if (!cachedWeights && !memory.data)
+        return false;
     auto* weights = static_cast<float*>(memory.data);
-    float total = 0;
-    for (int k = -int(radius); k <= int(radius); ++k) {
-        float w = expf(-float(k * k) / (2 * sigma * sigma));
-        weights[k + radius] = w;
-        total += w;
+    if (!cachedWeights) {
+        float total = 0;
+        for (int k = -int(radius); k <= int(radius); ++k) {
+            float w = expf(-float(k * k) / (2 * sigma * sigma));
+            weights[k + radius] = w;
+            total += w;
+        }
+        for (uint32_t k = 0; k < taps; ++k)
+            weights[k] /= total;
     }
-    for (uint32_t k = 0; k < taps; ++k)
-        weights[k] /= total;
+    const float* kernel = cachedWeights ? cachedWeights : weights;
     for (uint32_t y = 0; y < height; ++y)
         for (uint32_t x = 0; x < out.width; ++x) {
             uint32_t pixel = 0;
@@ -218,7 +225,7 @@ bool blur(Scratch& s, const View& out, const View& in, float sigma, bool horizon
                 for (int k = -int(radius); k <= int(radius); ++k) {
                     int xx = int(x) + (horizontal ? k : 0), yy = int(y) + (horizontal ? 0 : k);
                     if (xx >= 0 && yy >= 0 && xx < int(out.width) && yy < int(height))
-                        sum += channel(in.pixel(size_t(yy) * out.width + xx), c) * weights[k + radius];
+                        sum += channel(in.pixel(size_t(yy) * out.width + xx), c) * kernel[k + radius];
                 }
                 pixel |= filtermath::roundPositive(sum) << (c * 8);
             }
@@ -254,41 +261,51 @@ bool shadowChain(const FilterPrimitive* p, uint32_t n, const uint32_t* refs,
         if (!sameRegion(p[i].region, region)) return false;
     return true;
 }
-bool shadow(Scratch& s, const FilterSource& source, uint32_t* destination,
-            const FilterPrimitive* ops, const FilterRegion& region)
-{
+bool shadow(Scratch& s, const FilterSource& source, uint32_t* destination, const FilterPrimitive* ops,
+    const FilterRegion& region, const float* cachedWeights) {
     uint32_t width = source.width, height = source.height;
     uint64_t count = uint64_t(width) * height;
     float sigma = ops[0].x, dy = ops[1].y;
     int radius = int(ceilf(sigma * 3));
     uint32_t taps = uint32_t(radius * 2 + 1);
     if (!s.spend(count * (uint64_t(8) * taps + 64) + taps * 2)) return false;
-    Allocation planes(s, count * 3), weightMemory(s, uint64_t(taps) * sizeof(float));
-    if (!planes.data || !weightMemory.data) return false;
+    Allocation planes(s, count * 3), overlapMemory(s, uint64_t(width + height) * sizeof(float));
+    if (!planes.data || !overlapMemory.data)
+        return false;
     auto* alpha = static_cast<uint8_t*>(planes.data);
     auto* temporary = alpha + count;
     auto* cover = temporary + count;
-    auto* weights = static_cast<float*>(weightMemory.data);
-    float total = 0;
-    for (int k = -radius; k <= radius; ++k) {
-        float w = expf(-float(k * k) / (2 * sigma * sigma));
-        weights[k + radius] = w;
-        total += w;
-    }
-    for (uint32_t k = 0; k < taps; ++k)
-        weights[k] /= total;
+    const auto* weights = cachedWeights;
+    auto* horizontal = static_cast<float*>(overlapMemory.data);
+    auto* vertical = horizontal + width;
+    for (uint32_t x = 0; x < width; ++x)
+        horizontal[x] = fmaxf(0, fminf(float(x + 1), region.right) - fmaxf(float(x), region.left));
+    for (uint32_t y = 0; y < height; ++y)
+        vertical[y] = fmaxf(0, fminf(float(y + 1), region.bottom) - fmaxf(float(y), region.top));
+    memset(alpha, 0, size_t(count) * 2);
+    uint32_t left = width, top = height, right = 0, bottom = 0;
     for (uint32_t y = 0; y < height; ++y)
         for (uint32_t x = 0; x < width; ++x) {
             size_t i = size_t(y) * width + x;
             alpha[i] = uint8_t(source.data[size_t(y) * source.stride + x] >> 24);
-            cover[i] = uint8_t(coverage(region, x, y));
+            cover[i] = uint8_t(filtermath::roundPositive(horizontal[x] * vertical[y] * 255));
+            if (alpha[i]) {
+                left = x < left ? x : left;
+                top = y < top ? y : top;
+                right = x + 1 > right ? x + 1 : right;
+                bottom = y + 1 > bottom ? y + 1 : bottom;
+            }
         }
+    const uint32_t firstX = left > uint32_t(radius) ? left - radius : 0;
+    const uint32_t endX = right + radius < width ? right + radius : width;
+    const uint32_t firstY = top > uint32_t(radius) ? top - radius : 0;
+    const uint32_t endY = bottom + radius < height ? bottom + radius : height;
     for (uint32_t axis = 0; axis < 2; ++axis) {
         const auto* in = axis ? temporary : alpha;
         auto* out = axis ? alpha : temporary;
         int step = axis ? int(width) : 1;
-        for (uint32_t y = 0; y < height; ++y)
-            for (uint32_t x = 0; x < width; ++x) {
+        for (uint32_t y = axis ? firstY : top; right && y < (axis ? endY : bottom); ++y)
+            for (uint32_t x = firstX; x < endX; ++x) {
                 size_t i = size_t(y) * width + x;
                 int position = int(axis ? y : x), extent = int(axis ? height : width);
                 int first = position < radius ? -position : -radius;
@@ -333,10 +350,17 @@ struct FilterGraph::Impl
     FilterPrimitive* ops;
     uint32_t* refs;
     uint32_t* uses;
-    uint32_t count, refCount, output;
+    uint32_t count = 0, refCount, output;
+    float** kernels = nullptr;
+    uint64_t storage = 0;
     FilterRegion region;
     ~Impl()
     {
+        if (kernels) {
+            for (uint32_t i = 0; i < count * 2; ++i)
+                tvg::free(kernels[i]);
+            tvg::free(kernels);
+        }
         tvg::free(ops);
         tvg::free(refs);
         tvg::free(uses);
@@ -357,20 +381,28 @@ FilterGraph* FilterGraph::gen() noexcept
     auto* p = tvg::malloc(sizeof(FilterGraph));
     return p ? new (p) FilterGraph() : nullptr;
 }
-FilterResult FilterGraph::configure(const FilterGraphDesc& descriptor) noexcept
-{
+uint64_t FilterGraph::storageBytes() const noexcept { return impl ? impl->storage : 0; }
+FilterResult FilterGraph::configure(const FilterGraphDesc& descriptor, uint64_t storageLimit) noexcept {
     const FilterGraphDesc d = descriptor;
     if (!d.count || d.count > MaxOps || !d.primitives || d.mergeCount > MaxRefs
         || (d.mergeCount && !d.mergeInputs) || d.output >= d.count || !regionValid(d.region))
         return FilterResult::InvalidArguments;
+    uint64_t needed = sizeof(Impl)
+        + uint64_t(d.count) * (sizeof(FilterPrimitive) + sizeof(uint32_t) + sizeof(float*) * 2)
+        + uint64_t(d.mergeCount ? d.mergeCount : 1) * sizeof(uint32_t);
+    if (needed > storageLimit || storageBytes() > storageLimit - needed)
+        return FilterResult::Limit;
     // Allocate and copy before replacing the previous immutable configured state.
     auto* memory = tvg::malloc(sizeof(Impl));
     if (!memory) return FilterResult::FailedAllocation;
     auto* candidate = new (memory) Impl;
+    candidate->count = d.count;
+    candidate->storage = needed;
+    candidate->kernels = tvg::calloc<float*>(d.count * 2, sizeof(float*));
     candidate->ops = tvg::malloc<FilterPrimitive>(size_t(d.count) * sizeof(FilterPrimitive));
     candidate->refs = tvg::malloc<uint32_t>(size_t(d.mergeCount ? d.mergeCount : 1) * sizeof(uint32_t));
     candidate->uses = tvg::calloc<uint32_t>(d.count, sizeof(uint32_t));
-    if (!candidate->ops || !candidate->refs || !candidate->uses) {
+    if (!candidate->kernels || !candidate->ops || !candidate->refs || !candidate->uses) {
         delete candidate;
         return FilterResult::FailedAllocation;
     }
@@ -441,6 +473,43 @@ FilterResult FilterGraph::configure(const FilterGraphDesc& descriptor) noexcept
                 use(candidate->refs[p.mergeFirst + j]);
     }
     use(d.output);
+    // Size kernels from the validated owned snapshot, never caller metadata.
+    for (uint32_t i = 0; i < d.count; ++i)
+        if (candidate->ops[i].op == FilterOp::GaussianBlur)
+            for (uint32_t axis = 0; axis < 2; ++axis) {
+                const float sigma = axis ? candidate->ops[i].y : candidate->ops[i].x;
+                if (sigma >= 0.0001f)
+                    needed += uint64_t(2 * uint32_t(ceilf(sigma * 3)) + 1) * sizeof(float);
+            }
+    if (needed > storageLimit || storageBytes() > storageLimit - needed) {
+        delete candidate;
+        return FilterResult::Limit;
+    }
+    candidate->storage = needed;
+    for (uint32_t i = 0; i < d.count; ++i)
+        if (candidate->ops[i].op == FilterOp::GaussianBlur) {
+            for (uint32_t axis = 0; axis < 2; ++axis) {
+                const float sigma = axis ? candidate->ops[i].y : candidate->ops[i].x;
+                if (sigma < 0.0001f)
+                    continue;
+                const int radius = int(ceilf(sigma * 3));
+                const uint32_t taps = 2 * radius + 1;
+                auto* weights = tvg::malloc<float>(size_t(taps) * sizeof(float));
+                if (!weights) {
+                    delete candidate;
+                    return FilterResult::FailedAllocation;
+                }
+                candidate->kernels[i * 2 + axis] = weights;
+                float total = 0;
+                for (int k = -radius; k <= radius; ++k) {
+                    float w = expf(-float(k * k) / (2 * sigma * sigma));
+                    weights[k + radius] = w;
+                    total += w;
+                }
+                for (uint32_t k = 0; k < taps; ++k)
+                    weights[k] /= total;
+            }
+        }
     auto* previous = impl;
     impl = candidate;
     delete previous;
@@ -482,7 +551,8 @@ FilterResult FilterGraph::apply(const FilterSource& sourceDescriptor, const Filt
     uint64_t count = uint64_t(width) * height;
     if (options.optimize && shadowChain(impl->ops, impl->count, impl->refs, impl->output, impl->region)) {
         Allocation pixels(scratch, count * sizeof(uint32_t));
-        if (!pixels.data || !shadow(scratch, source, static_cast<uint32_t*>(pixels.data), impl->ops, impl->region))
+        if (!pixels.data
+            || !shadow(scratch, source, static_cast<uint32_t*>(pixels.data), impl->ops, impl->region, impl->kernels[0]))
             return finish();
         if (!scratch.spend(count)) return finish();
         for (uint32_t y = 0; y < height; ++y)
@@ -530,7 +600,8 @@ FilterResult FilterGraph::apply(const FilterSource& sourceDescriptor, const Filt
                 int32_t tmpSlot = pool.take(count * (alpha ? 1 : 4));
                 if (tmpSlot < 0) return finish();
                 View tmp{pool.slots[tmpSlot].data, width, width, alpha, alpha, tmpSlot};
-                bool ok = blur(scratch, tmp, a, op.x, true, height) && blur(scratch, out, tmp, op.y, false, height);
+                bool ok = blur(scratch, tmp, a, op.x, true, height, impl->kernels[i * 2])
+                    && blur(scratch, out, tmp, op.y, false, height, impl->kernels[i * 2 + 1]);
                 pool.drop(tmpSlot);
                 if (!ok) return finish();
                 break;

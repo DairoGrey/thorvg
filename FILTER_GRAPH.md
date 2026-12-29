@@ -21,6 +21,14 @@ preserves the prior graph. The bounds are 256 operations, 1,024 merge references
 2,048 pixels per surface axis, sigma up to 128 and displacement up to 32,768.
 Regions use finite, ordered device-pixel edges; empty regions are supported.
 
+Gaussian weights are owned by the configured graph and reused by `apply()`.
+`configure(desc, storageLimit)` bounds the combined payload of the existing and
+candidate configurations; its default is 32 MiB. `storageBytes()` reports the
+current configuration payload, including descriptors, references and kernels,
+but excluding allocator overhead and the graph handle. Allocation or budget
+failure preserves the previous graph. Kernel sizes are derived from the validated
+owned descriptor copy. The storage limit is independent of per-call scratch.
+
 `apply()` is synchronous. Source and target surfaces contain premultiplied
 `uint32_t` pixel words `0xAABBGGRR`, independent of host byte order. Stride and
 capacity are measured in pixels. Metadata/options/statistics and private graph
@@ -64,6 +72,13 @@ retains each intermediate rounding and coverage step. A nonmatching graph uses
 the generic supported operations. `FilterOptions::optimize = false` selects the
 RGBA evaluator for differential tests. No stock `DropShadow` substitution occurs.
 
+The fused shadow evaluator scans source alpha and limits separable convolution
+to its conservatively expanded support. It still merges SourceGraphic over the
+complete output region. Empty sources, edges and fractional offsets preserve
+the generic result. Per-axis coverage tables retain the original multiplication
+and byte rounding order. Conservative full-surface work charging is retained;
+this optimization does not raise the accepted-work bound.
+
 The default per-call bounds are 64 MiB scratch payload and one billion abstract
 pixel/sample work units. `FilterStats` reports the measured scratch high-water
 mark, charged work, alpha operations, reused surfaces and fused graphs. Failure
@@ -75,3 +90,6 @@ wall-clock guarantee.
 guards, fractional regions/offsets, anisotropic blur, padded surfaces, in-place
 publication, immutable configuration, malformed descriptors and budget errors.
 No browser-conformance or non-host hardware result is implied by these tests.
+Sparse/empty alpha, corner pixels, negative and large fractional displacements,
+cached-kernel lifetime and failed reconfiguration are also compared with the
+generic evaluator under ASan, UBSan and LeakSanitizer in the EBS host suite.

@@ -227,3 +227,34 @@ TEST_CASE("Filter graph last-consumer reuse preserves branches and early output"
     }
 #endif
 }
+
+TEST_CASE("Sparse shadow bounds and cached kernels preserve exact output", "[tvgFilterGraph]") {
+#ifdef THORVG_CPU_ENGINE_SUPPORT
+    std::vector<FilterPrimitive> ops;
+    std::vector<uint32_t> refs;
+    auto description = shadow(ops, refs, { 0.25f, 0.5f, 18.75f, 12.25f });
+    auto graph = std::unique_ptr<FilterGraph>(FilterGraph::gen());
+    REQUIRE(graph);
+    for (float offset : { -16.25f, -0.5f, 0.0f, 0.75f, 18.5f }) {
+        ops[1].y = offset;
+        REQUIRE(graph->configure(description) == FilterResult::Success);
+        const auto retained = graph->storageBytes();
+        REQUIRE(retained > 0);
+        REQUIRE(graph->configure(description, retained) == FilterResult::Limit);
+        REQUIRE(graph->storageBytes() == retained);
+        for (unsigned position : { 0u, 18u, 123u, 246u, 247u }) {
+            std::vector<uint32_t> input(247, 0), expected(247), actual(247);
+            if (position < 247)
+                input[position] = 0x80402010;
+            FilterSource source { input.data(), 19, 13, 19, input.size() };
+            FilterOptions generic;
+            generic.optimize = false;
+            REQUIRE(graph->apply(source, { expected.data(), 19, 13, 19, expected.size() }, generic)
+                == FilterResult::Success);
+            REQUIRE(graph->apply(source, { actual.data(), 19, 13, 19, actual.size() }) == FilterResult::Success);
+            REQUIRE(actual == expected);
+            REQUIRE(graph->storageBytes() == retained);
+        }
+    }
+#endif
+}

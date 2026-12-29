@@ -2621,7 +2621,8 @@ public:
     static FilterGraph* gen() noexcept;
     ~FilterGraph();
     static void operator delete(void* pointer) noexcept;
-    FilterResult configure(const FilterGraphDesc& descriptor) noexcept;
+    FilterResult configure(const FilterGraphDesc& descriptor, uint64_t storageLimit = 32ull * 1024 * 1024) noexcept;
+    uint64_t storageBytes() const noexcept;
     FilterResult apply(const FilterSource& source, const FilterTarget& target,
                        const FilterOptions& options = {}, FilterStats* stats = nullptr) const noexcept;
 private:
