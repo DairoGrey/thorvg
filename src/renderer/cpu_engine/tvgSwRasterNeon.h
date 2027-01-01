@@ -72,12 +72,15 @@ static inline uint32_t neonInterpDownScaler(const uint32_t* img, uint32_t stride
 static inline uint8x8_t ALPHA_BLEND(uint8x8_t c, uint8x8_t a)
 {
     uint16x8_t t = vmull_u8(c, a);
+    // Match the scalar channel rule c * (a + 1) / 256, including a == 255.
+    t = vaddw_u8(t, c);
     return vshrn_n_u16(t, 8);
 }
 
 
 static void neonRasterGrayscale8(uint8_t* dst, uint8_t val, uint32_t offset, int32_t len)
 {
+    if (len <= 0) return;
     dst += offset;
 
     int32_t i = 0;
@@ -100,6 +103,7 @@ static void neonRasterGrayscale8(uint8_t* dst, uint8_t val, uint32_t offset, int
 
 static void neonRasterPixel32(uint32_t *dst, uint32_t val, uint32_t offset, int32_t len)
 {
+    if (len <= 0) return;
     dst += offset;
 
     uint32x4_t vectorVal = vdupq_n_u32(val);
@@ -134,8 +138,6 @@ static bool neonRasterTranslucentRle(SwSurface* surface, const SwRle* rle, const
     if (surface->channelSize == sizeof(uint32_t)) {
         auto color = surface->join(c.r, c.g, c.b, c.a);
         uint32_t src;
-        uint8x8_t *vDst = nullptr;
-        int32_t align;
 
         for (auto span = rle->fetch(bbox, &end); span < end; ++span) {
             if (!span->fetch(bbox, x, len)) continue;
@@ -145,24 +147,16 @@ static bool neonRasterTranslucentRle(SwSurface* surface, const SwRle* rle, const
             auto dst = &surface->buf32[span->y * surface->stride + x];
             auto ialpha = IA(src);
 
-            if ((((uintptr_t) dst) & 0x7) != 0) {
-                //fill not aligned byte
-                *dst = src + ALPHA_BLEND(*dst, ialpha);
-                vDst = (uint8x8_t*)(dst + 1);
-                align = 1;
-            } else {
-                vDst = (uint8x8_t*) dst;
-                align = 0;
-            }
-
             uint8x8_t vSrc = (uint8x8_t) vdup_n_u32(src);
             uint8x8_t vIalpha = vdup_n_u8((uint8_t) ialpha);
 
-            for (int32_t x = 0; x < (len - align) / 2; ++x)
-                vDst[x] = vadd_u8(vSrc, ALPHA_BLEND(vDst[x], vIalpha));
+            // Explicit unaligned loads/stores keep odd-pixel starts valid
+            // without dereferencing a vector pointer with stronger alignment.
+            auto bytes = reinterpret_cast<uint8_t*>(dst);
+            for (int32_t x = 0; x < len / 2; ++x, bytes += 8)
+                vst1_u8(bytes, vadd_u8(vSrc, ALPHA_BLEND(vld1_u8(bytes), vIalpha)));
 
-            auto leftovers = (len - align) % 2;
-            if (leftovers > 0) dst[len - 1] = src + ALPHA_BLEND(dst[len - 1], ialpha);
+            if (len % 2) dst[len - 1] = src + ALPHA_BLEND(dst[len - 1], ialpha);
         }
     //8bit grayscale
     } else if (surface->channelSize == sizeof(uint8_t)) {
@@ -185,6 +179,7 @@ static bool neonRasterTranslucentRle(SwSurface* surface, const SwRle* rle, const
 
 static bool neonRasterTranslucentRect(SwSurface* surface, const RenderRegion& bbox, const RenderColor& c)
 {
+    if (bbox.invalid()) return true;
     auto h = bbox.h();
     auto w = bbox.w();
 
@@ -197,27 +192,14 @@ static bool neonRasterTranslucentRect(SwSurface* surface, const RenderRegion& bb
         auto vColor = vdup_n_u32(color);
         auto vIalpha = vdup_n_u8((uint8_t) ialpha);
 
-        uint8x8_t* vDst = nullptr;
-        uint32_t align;
-
         for (uint32_t y = 0; y < h; ++y) {
             auto dst = &buffer[y * surface->stride];
 
-            if ((((uintptr_t) dst) & 0x7) != 0) {
-                //fill not aligned byte
-                *dst = color + ALPHA_BLEND(*dst, ialpha);
-                vDst = (uint8x8_t*) (dst + 1);
-                align = 1;
-            } else {
-                vDst = (uint8x8_t*) dst;
-                align = 0;
-            }
+            auto bytes = reinterpret_cast<uint8_t*>(dst);
+            for (uint32_t x = 0; x < w / 2; ++x, bytes += 8)
+                vst1_u8(bytes, vadd_u8((uint8x8_t)vColor, ALPHA_BLEND(vld1_u8(bytes), vIalpha)));
 
-            for (uint32_t x = 0; x <  (w - align) / 2; ++x)
-                vDst[x] = vadd_u8((uint8x8_t)vColor, ALPHA_BLEND(vDst[x], vIalpha));
-
-            auto leftovers = (w - align) % 2;
-            if (leftovers > 0) dst[w - 1] = color + ALPHA_BLEND(dst[w - 1], ialpha);
+            if (w % 2) dst[w - 1] = color + ALPHA_BLEND(dst[w - 1], ialpha);
         }
     //8bit grayscale
     } else if (surface->channelSize == sizeof(uint8_t)) {
